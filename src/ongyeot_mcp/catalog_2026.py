@@ -28,7 +28,35 @@ COPAY_RATES: dict[str, float] = {
     "감경9": 0.09,
     "감경6": 0.06,
     "기초수급": 0.00,
-    "의료급여": 0.00,
+    "기초의료급여": 0.00,
+    "기타의료급여": 0.06,
+}
+
+# 2026년 복지용구 예비급여 시범사업 본인부담률 (일반 30%, 12개 시군구 실거주·참여사업소 확인 필수)
+PILOT_BENEFIT_GENERAL_COPAY_RATE: float = 0.30
+PILOT_BENEFIT_REGION_NOTICE: str = (
+    "예비급여 시범사업 품목은 일반 본인부담률 30%(감경 18%/12%, 기초수급 0%)가 적용되며, "
+    "서울 노원구 등 12개 시범사업 시군구 실거주 및 참여사업소 여부를 반드시 사전 확인해야 합니다."
+)
+
+# 2026년 주야간보호 월 15일 이상(1일 8시간 이상) 이용 시 월 한도 추가 산정 비율
+GRADE_ADDITIONAL_CAP_RATE_2026: dict[str, float] = {
+    "1등급": 0.10,
+    "2등급": 0.10,
+    "3등급": 0.20,
+    "4등급": 0.20,
+    "5등급": 0.20,
+    "인지지원등급": 0.00,
+}
+
+# 2026년 등급별 허용 재가급여 서비스 (인지지원등급은 일반 방문요양 불가)
+GRADE_ALLOWED_HOME_CARE_SERVICES_2026: dict[str, frozenset[str]] = {
+    "1등급": frozenset({"주야간보호", "방문요양", "방문간호", "방문목욕"}),
+    "2등급": frozenset({"주야간보호", "방문요양", "방문간호", "방문목욕"}),
+    "3등급": frozenset({"주야간보호", "방문요양", "방문간호", "방문목욕"}),
+    "4등급": frozenset({"주야간보호", "방문요양", "방문간호", "방문목욕"}),
+    "5등급": frozenset({"주야간보호", "방문요양", "방문간호", "방문목욕"}),
+    "인지지원등급": frozenset({"주야간보호", "방문간호", "방문목욕"}),
 }
 
 # ---------------------------------------------------------------------------
@@ -64,36 +92,42 @@ DAY_NIGHT_CARE_FEES_2026: dict[str, dict[str, int]] = {
         "6_8h": 56_060,
         "8_10h": 69_730,
         "10_13h": 76_820,
+        "13h_plus": 82_370,
     },
     "2등급": {
         "3_6h": 38_720,
         "6_8h": 51_930,
         "8_10h": 64_590,
         "10_13h": 71_160,
+        "13h_plus": 76_310,
     },
     "3등급": {
         "3_6h": 35_740,
         "6_8h": 47_940,
         "8_10h": 59_640,
         "10_13h": 65_750,
+        "13h_plus": 70_500,
     },
     "4등급": {
         "3_6h": 34_120,
         "6_8h": 46_300,
         "8_10h": 58_010,
         "10_13h": 64_090,
+        "13h_plus": 68_860,
     },
     "5등급": {
         "3_6h": 32_490,
         "6_8h": 44_650,
         "8_10h": 56_360,
         "10_13h": 62_460,
+        "13h_plus": 67_240,
     },
     "인지지원등급": {
         "3_6h": 32_490,
         "6_8h": 44_650,
         "8_10h": 56_360,
         "10_13h": 56_360,
+        "13h_plus": 56_360,
     },
 }
 
@@ -102,6 +136,7 @@ DAY_NIGHT_DURATION_HOURS: dict[str, float] = {
     "6_8h": 7.0,
     "8_10h": 9.0,
     "10_13h": 11.0,
+    "13h_plus": 13.5,
 }
 
 VISIT_NURSE_DURATION_HOURS: dict[str, float] = {
@@ -131,6 +166,8 @@ class WelfareEquipmentItem:
     base_clinical_utility: int
     commerce_category: str
     aliases: tuple[str, ...] = ()
+    is_pilot_benefit: bool = False
+    registered_product_available: bool = True
 
 
 EQUIPMENT_CATALOG_2026: tuple[WelfareEquipmentItem, ...] = (
@@ -216,7 +253,21 @@ EQUIPMENT_CATALOG_2026: tuple[WelfareEquipmentItem, ...] = (
         risk_tags=("야간배뇨", "화장실낙상", "거동불편", "요실금", "낙상위험"),
         base_clinical_utility=78,
         commerce_category="배설·위생 케어",
-        aliases=("이동식변기", "간이변기"),
+        aliases=("이동식변기",),
+    ),
+    WelfareEquipmentItem(
+        item_id="simple_bedpan",
+        name_ko="간이변기",
+        mode="purchase",
+        purchase_price_krw=28_000,
+        monthly_rental_krw=None,
+        durable_years=None,
+        annual_qty_limit=2,
+        is_smart_device=False,
+        risk_tags=("와상", "야간배뇨", "배설불편", "요실금"),
+        base_clinical_utility=62,
+        commerce_category="배설·위생 케어",
+        aliases=("간이 변기", "침상변기"),
     ),
     WelfareEquipmentItem(
         item_id="walking_cane",
@@ -329,6 +380,7 @@ EQUIPMENT_CATALOG_2026: tuple[WelfareEquipmentItem, ...] = (
         base_clinical_utility=94,
         commerce_category="스마트 돌봄 기기",
         aliases=("낙상알림시스템", "낙상알림시스템[스마트 예비급여]", "낙상감지센서", "스마트낙상감지기"),
+        registered_product_available=False,
     ),
     WelfareEquipmentItem(
         item_id="digital_pill_dispenser",
@@ -343,6 +395,8 @@ EQUIPMENT_CATALOG_2026: tuple[WelfareEquipmentItem, ...] = (
         base_clinical_utility=92,
         commerce_category="스마트 예비급여 기기",
         aliases=("디지털 복약알림기", "복약알림기", "스마트약통"),
+        is_pilot_benefit=True,
+        registered_product_available=True,
     ),
     WelfareEquipmentItem(
         item_id="electric_care_bed",
@@ -357,6 +411,20 @@ EQUIPMENT_CATALOG_2026: tuple[WelfareEquipmentItem, ...] = (
         base_clinical_utility=90,
         commerce_category="대여 중증 케어",
         aliases=("의료용전동침대", "전동 침대"),
+    ),
+    WelfareEquipmentItem(
+        item_id="manual_bed",
+        name_ko="수동침대",
+        mode="rental",
+        purchase_price_krw=None,
+        monthly_rental_krw=32_000,
+        durable_years=10,
+        annual_qty_limit=1,
+        is_smart_device=False,
+        risk_tags=("와상", "기립곤란", "거동불편", "욕창위험"),
+        base_clinical_utility=80,
+        commerce_category="대여 중증 케어",
+        aliases=("수동 침대", "의료용수동침대"),
     ),
     WelfareEquipmentItem(
         item_id="manual_wheelchair",
@@ -401,6 +469,20 @@ EQUIPMENT_CATALOG_2026: tuple[WelfareEquipmentItem, ...] = (
         aliases=("이동식욕조", "간이욕조"),
     ),
     WelfareEquipmentItem(
+        item_id="bath_lift",
+        name_ko="목욕리프트",
+        mode="rental",
+        purchase_price_krw=None,
+        monthly_rental_krw=58_000,
+        durable_years=3,
+        annual_qty_limit=1,
+        is_smart_device=False,
+        risk_tags=("와상", "목욕불편", "욕실위험", "거동불편"),
+        base_clinical_utility=77,
+        commerce_category="대여 위생 케어",
+        aliases=("목욕 리프트", "욕조리프트"),
+    ),
+    WelfareEquipmentItem(
         item_id="pressure_relief_mattress",
         name_ko="욕창예방매트리스",
         mode="both",
@@ -417,16 +499,30 @@ EQUIPMENT_CATALOG_2026: tuple[WelfareEquipmentItem, ...] = (
     WelfareEquipmentItem(
         item_id="indoor_ramp",
         name_ko="실내용 경사로",
-        mode="both",
+        mode="purchase",
         purchase_price_krw=180_000,
-        monthly_rental_krw=32_000,
+        monthly_rental_krw=None,
         durable_years=2,
-        annual_qty_limit=1,
+        annual_qty_limit=6,
         is_smart_device=False,
         risk_tags=("문턱낙상", "낙상위험", "휠체어사용", "보행불안", "거동불편"),
         base_clinical_utility=79,
         commerce_category="주거·이동 안전",
-        aliases=("경사로", "문턱경사로", "실내경사로"),
+        aliases=("문턱경사로", "실내경사로", "실내용경사로"),
+    ),
+    WelfareEquipmentItem(
+        item_id="outdoor_ramp",
+        name_ko="실외용 경사로",
+        mode="both",
+        purchase_price_krw=320_000,
+        monthly_rental_krw=42_000,
+        durable_years=8,
+        annual_qty_limit=1,
+        is_smart_device=False,
+        risk_tags=("문턱낙상", "낙상위험", "휠체어사용", "외출보조", "거동불편"),
+        base_clinical_utility=79,
+        commerce_category="주거·이동 안전",
+        aliases=("실외경사로", "실외용경사로", "경사로"),
     ),
     WelfareEquipmentItem(
         item_id="companion_ai_robot",
@@ -441,6 +537,7 @@ EQUIPMENT_CATALOG_2026: tuple[WelfareEquipmentItem, ...] = (
         base_clinical_utility=91,
         commerce_category="스마트 돌봄 기기",
         aliases=("대화형 정서지원기기", "AI돌봄인형", "돌봄로봇", "정서지원기기"),
+        registered_product_available=False,
     ),
 )
 
@@ -677,6 +774,10 @@ _GRADE_ALIASES: dict[str, str] = {
     "인지": "인지지원등급",
 }
 
+_AMBIGUOUS_COPAY_ALIASES: frozenset[str] = frozenset(
+    {"수급자", "의료급여", "의료급여수급자"}
+)
+
 _COPAY_ALIASES: dict[str, str] = {
     "일반": "일반",
     "일반15": "일반",
@@ -695,10 +796,12 @@ _COPAY_ALIASES: dict[str, str] = {
     "기초수급": "기초수급",
     "기초생활수급": "기초수급",
     "기초생활수급자": "기초수급",
-    "수급자": "기초수급",
     "0%": "기초수급",
-    "의료급여": "의료급여",
-    "의료급여수급자": "의료급여",
+    "기초의료급여": "기초의료급여",
+    "의료급여면제": "기초의료급여",
+    "기타의료급여": "기타의료급여",
+    "의료급여감경": "기타의료급여",
+    "의료급여6%": "기타의료급여",
 }
 
 
@@ -715,6 +818,12 @@ def normalize_grade(grade: str) -> str:
 def normalize_copay_tier(copay_tier: str) -> str:
     """본인부담률 구분 문자열을 표준 키로 정규화한다."""
     cleaned = copay_tier.strip().replace(" ", "")
+    if cleaned in _AMBIGUOUS_COPAY_ALIASES:
+        raise ValueError(
+            f"모호한 본인부담 구분입니다: '{copay_tier}'. "
+            "면제 대상은 '기초수급'(0%) 또는 '기초의료급여'(0%), "
+            "감경 대상은 '기타의료급여'(6%)로 명확히 지정해 주세요."
+        )
     normalized = _COPAY_ALIASES.get(cleaned)
     if normalized is None:
         valid = ", ".join(COPAY_RATES.keys())

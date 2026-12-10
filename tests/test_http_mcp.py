@@ -219,7 +219,7 @@ def test_stateless_tools_call_all_five_tools(live_server_url: str) -> None:
         },
     )
     assert r3["risk_tier"] == "긴급개입"
-    assert r3["urgency_sla"] == "48시간 내 대면 방문"
+    assert r3["urgency_sla"] == "즉시 비상연락 및 당일 긴급 대응"
 
     # 4. triage_municipality_caseload
     r4 = _call_tool(
@@ -282,3 +282,126 @@ def test_mcp_notification_and_invalid_tool_input_handled_cleanly(live_server_url
     assert err_data["result"]["isError"] is True
     assert "지원하지 않는 장기요양 등급" in err_data["result"]["content"][0]["text"]
 
+
+
+def test_p0_6_origin_header_validation(live_server_url: str) -> None:
+    """MCP 2025-03-26 Origin 검증: Origin 없음(200), 허용 Origin(200), 비허용 Origin(403)."""
+    payload = {"jsonrpc": "2.0", "id": 301, "method": "tools/list", "params": {}}
+
+    # 1) Origin 없음 -> 200 OK (서버 간 통신)
+    resp_none = httpx.post(
+        f"{live_server_url}/mcp",
+        json=payload,
+        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+        timeout=5.0,
+    )
+    assert resp_none.status_code == 200
+
+    # 2) 허용 Origin (localhost 및 *.be-myagent.ai) -> 200 OK
+    for allowed_origin in ("http://localhost:3000", "http://127.0.0.1:8080", "https://builder.be-myagent.ai"):
+        resp_ok = httpx.post(
+            f"{live_server_url}/mcp",
+            json=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Origin": allowed_origin,
+            },
+            timeout=5.0,
+        )
+        assert resp_ok.status_code == 200, f"허용 Origin 거부됨: {allowed_origin}"
+
+    # 3) 악성/미허용 Origin -> 403 Forbidden
+    resp_evil = httpx.post(
+        f"{live_server_url}/mcp",
+        json=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Origin": "https://evil.example",
+        },
+        timeout=5.0,
+    )
+    assert resp_evil.status_code == 403
+    assert resp_evil.json()["error"] == "Forbidden Origin"
+
+
+def test_p0_7_jsonrpc_batch_and_http_negotiation(live_server_url: str) -> None:
+    """MCP 2025-03-26 JSON-RPC 배치 수신(혼합/알림전용/빈배치) 및 Accept 협상·GET / SSE 분기 검증."""
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+
+    # 1) 혼합 배치: initialize + tools/list + notification -> 응답 2건 JSON 배열
+    batch_payload = [
+        {
+            "jsonrpc": "2.0",
+            "id": "b-1",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "batch-test", "version": "1.0.0"},
+            },
+        },
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": "b-2", "method": "tools/list", "params": {}},
+    ]
+    batch_resp = httpx.post(f"{live_server_url}/mcp", json=batch_payload, headers=headers, timeout=10.0)
+    assert batch_resp.status_code == 200
+    batch_data = batch_resp.json()
+    assert isinstance(batch_data, list)
+    assert len(batch_data) == 2
+    assert {item["id"] for item in batch_data} == {"b-1", "b-2"}
+
+    # 2) 알림 전용 배치 -> 202 Accepted
+    notif_batch_resp = httpx.post(
+        f"{live_server_url}/mcp",
+        json=[{"jsonrpc": "2.0", "method": "notifications/initialized"}],
+        headers=headers,
+        timeout=5.0,
+    )
+    assert notif_batch_resp.status_code == 202
+
+    # 3) 빈 배치 -> 400 Invalid Request
+    empty_batch_resp = httpx.post(f"{live_server_url}/mcp", json=[], headers=headers, timeout=5.0)
+    assert empty_batch_resp.status_code == 400
+
+    # 4) 명시적 Accept: text/event-stream 단독 POST는 덮어쓰지 않고 406 반환
+    sse_only_post = httpx.post(
+        f"{live_server_url}/mcp",
+        json={"jsonrpc": "2.0", "id": 401, "method": "tools/list", "params": {}},
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        timeout=5.0,
+    )
+    assert sse_only_post.status_code == 406
+
+    # 5) GET / with Accept: text/event-stream -> /mcp SSE 스트림으로 라우팅 (헬스 JSON 미반환)
+    with httpx.stream(
+        "GET",
+        f"{live_server_url}/",
+        headers={"Accept": "text/event-stream"},
+        timeout=5.0,
+    ) as get_root_sse:
+        assert get_root_sse.status_code == 200
+        assert "text/event-stream" in get_root_sse.headers.get("content-type", "")
+
+    # 6) 무상태 서버 DELETE /mcp -> 405
+    del_mcp = httpx.delete(f"{live_server_url}/mcp", timeout=5.0)
+    assert del_mcp.status_code == 405
+
+
+def test_p2_tool_descriptions_have_no_single_quoted_json(live_server_url: str) -> None:
+    """도구 파라미터 설명에 작은따옴표 의사 JSON 예시가 없는지 검증."""
+    data = _rpc_post(
+        live_server_url,
+        "/mcp",
+        {"jsonrpc": "2.0", "id": 501, "method": "tools/list", "params": {}},
+    )
+    for tool in data["result"]["tools"]:
+        for prop_name, prop_schema in tool["inputSchema"]["properties"].items():
+            desc = prop_schema.get("description", "")
+            assert "{'" not in desc and "[{'item'" not in desc, (
+                f"{tool['name']}.{prop_name} 설명에 작은따옴표 의사 JSON이 남아 있음: {desc}"
+            )

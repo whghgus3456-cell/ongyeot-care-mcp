@@ -9,7 +9,7 @@ description = "온곁 (2026 돌봄통합지원 × 실버·복지용구 커머스
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "mcp>=1.9.0,<2",
+    "mcp>=1.10.0,<2",
     "pydantic>=2.0",
     "uvicorn>=0.30",
     "starlette>=0.40",

@@ -49,8 +49,11 @@ def test_zero_network_imports_in_src() -> None:
 def test_catalog_has_all_2026_statutory_entries() -> None:
     assert ANNUAL_EQUIPMENT_CAP_KRW == 1_600_000
     assert len(GRADE_MONTHLY_CAP_2026) == 6
-    assert len(COPAY_RATES) == 5
-    assert len(EQUIPMENT_CATALOG_2026) >= 22
+    assert len(COPAY_RATES) == 6
+    assert COPAY_RATES["기초수급"] == 0.0
+    assert COPAY_RATES["기초의료급여"] == 0.0
+    assert COPAY_RATES["기타의료급여"] == 0.06
+    assert len(EQUIPMENT_CATALOG_2026) >= 26
     assert len(SILVER_COMMERCE_CATALOG_2026) >= 5
     assert all(p.coverage_status == "비급여 민간 커머스" for p in SILVER_COMMERCE_CATALOG_2026)
 
@@ -172,7 +175,7 @@ def test_equipment_dual_mode_breakeven_short_vs_long_months() -> None:
     short_dual = {d["item_id"]: d for d in short_res["dual_mode_comparisons"]}
     long_dual = {d["item_id"]: d for d in long_res["dual_mode_comparisons"]}
 
-    for item_id in ("pressure_relief_mattress", "indoor_ramp", "companion_ai_robot"):
+    for item_id in ("pressure_relief_mattress", "outdoor_ramp", "companion_ai_robot"):
         assert short_dual[item_id]["recommended_mode"] == "rental"
         assert short_dual[item_id]["savings_vs_alternative_krw"] > 0
         assert long_dual[item_id]["recommended_mode"] == "purchase"
@@ -246,15 +249,34 @@ def test_home_care_plan_detects_overage_and_saves_100pct_penalty() -> None:
     assert audit["monthly_total_cost_krw"] == 1_616_360
     assert audit["excess_over_cap_krw"] == 206_660
     assert audit["is_over_cap"] is True
-    # 한도 내 15% 본인부담(211,455원) + 초과분 100%(206,660원) = 418,115원
-    assert audit["copay_within_cap_krw"] == 211_455
-    assert audit["total_out_of_pocket_krw"] == 418_115
+    # 주야간보호 20일(8~10h) -> 4등급 +20% 추가한도(1,691,640원) 요건 충족 가능성도 동시 보고
+    assert audit["additional_cap_eligible"] is True
+    assert audit["effective_cap_if_additional_applied_krw"] == 1_691_640
+    assert audit["excess_if_additional_cap_applied_krw"] == 0
+    # 10원 미만 절사: 한도 내 15% 본인부담(211,450원) + 초과분 100%(206,660원) = 418,110원
+    assert audit["copay_within_cap_krw"] == 211_450
+    assert audit["total_out_of_pocket_krw"] == 418_110
 
     assert res["optimized_plan"]["overage_krw"] == 0
     comp = res["overage_savings_comparison"]
     assert comp is not None
     assert comp["saved_overage_penalty_krw"] == 206_660
     assert comp["net_out_of_pocket_savings_krw"] >= 206_660
+
+    # 추가한도 적용 시(apply_day_night_additional_cap=True) 초과액 0원 검증
+    res_add = optimize_home_care_plan(
+        grade="4등급",
+        copay_tier="일반",
+        care_needs=["치매", "독거"],
+        requested_schedule=requested,
+        weeks_per_month=4,
+        apply_day_night_additional_cap=True,
+    )
+    audit_add = res_add["requested_schedule_audit"]
+    assert audit_add["additional_cap_applied"] is True
+    assert audit_add["effective_monthly_cap_krw"] == 1_691_640
+    assert audit_add["excess_over_cap_krw"] == 0
+    assert audit_add["is_over_cap"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -298,14 +320,14 @@ def test_care_log_risk_monotonicity_healthy_vs_critical() -> None:
 
     assert r_healthy["risk_tier"] == "정상"
     assert r_healthy["risk_score"] < 25
-    assert r_healthy["urgency_sla"] == "정기 모니터링"
+    assert r_healthy["urgency_sla"] == "정기 3개월 모니터링"
 
     assert r_healthy["risk_score"] < r_moderate["risk_score"] < r_critical["risk_score"]
     assert r_moderate["risk_tier"] in {"주의", "경고"}
 
     assert r_critical["risk_tier"] == "긴급개입"
     assert r_critical["risk_score"] >= 75
-    assert r_critical["urgency_sla"] == "48시간 내 대면 방문"
+    assert r_critical["urgency_sla"] == "즉시 비상연락 및 당일 긴급 대응"
     assert r_critical["metrics"]["consecutive_missed_med_days"] == 3
     assert r_critical["metrics"]["total_falls"] == 2
     assert r_critical["metrics"]["total_wandering"] == 2
@@ -373,8 +395,8 @@ def test_triage_caseload_sorting_json_string_and_kpi_totals() -> None:
     # JSON 문자열 입력 호환성 검증
     res = triage_municipality_caseload(json.dumps(cases, ensure_ascii=False), max_daily_visits=2)
     assert res["total_cases"] == 4
-    assert res["tier_counts"]["긴급개입(48시간내)"] == 1
-    assert res["tier_counts"]["우선방문(금주내)"] == 1
+    assert res["tier_counts"]["긴급개입(당일즉시)"] == 1
+    assert res["tier_counts"]["우선방문(48시간내)"] == 1
     assert res["tier_counts"]["한도소멸임박_매칭대상(30일내)"] == 1
     assert res["tier_counts"]["정기관리"] == 1
 
@@ -405,15 +427,16 @@ def test_audit_claim_pass_on_compliant_claim() -> None:
         },
         used_equipment_amount_krw=200_000,
         planned_equipment_items=[
-            {"item": "낙상알림시스템[스마트 예비급여]", "mode": "purchase", "qty": 1},
+            {"item": "안전손잡이", "mode": "purchase", "qty": 2},
             {"item": "디지털 복약알림기[스마트 예비급여]", "mode": "purchase", "qty": 1},
-            {"item": "실내용 경사로", "mode": "rental", "months": 3},
+            {"item": "실외용 경사로", "mode": "rental", "months": 3},
         ],
         prior_purchases=[{"item": "지팡이", "years_ago": 3}],
         remaining_months_in_year=3,
     )
     assert res["gate_status"] == "PASS"
-    assert res["violation_count"] == 0
+    assert res["statutory_violation_count"] == 0
+    assert res["pilot_region_confirmation_required"] is True
     assert res["avoided_overpayment_krw"] == 0
 
 
@@ -537,7 +560,7 @@ def test_competition_scenario_2_care_log_escalation_to_care_plan_and_equipment()
         living_alone=True,
     )
     assert risk["risk_tier"] == "긴급개입"
-    assert risk["urgency_sla"] == "48시간 내 대면 방문"
+    assert risk["urgency_sla"] == "즉시 비상연락 및 당일 긴급 대응"
 
     # 감지된 위험 태그를 복지용구 최적화 및 재가케어플랜에 체이닝
     equip = optimize_welfare_equipment_commerce(
@@ -589,15 +612,15 @@ def test_competition_scenario_3_municipality_10_case_batch_triage() -> None:
     ]
     res = triage_municipality_caseload(cases, max_daily_visits=3)
     assert res["total_cases"] == 10
-    assert res["tier_counts"]["긴급개입(48시간내)"] == 3
-    assert res["tier_counts"]["우선방문(금주내)"] == 2
+    assert res["tier_counts"]["긴급개입(당일즉시)"] == 3
+    assert res["tier_counts"]["우선방문(48시간내)"] == 2
     assert res["tier_counts"]["한도소멸임박_매칭대상(30일내)"] == 3
     assert res["tier_counts"]["정기관리"] == 2
     assert res["prioritized_cases"][0]["case_id"] == "JN-01"
     assert res["total_expiring_benefit_at_risk_krw"] == (
         1_500_000 + 1_100_000 + 800_000 + 950_000 + 1_400_000 + 1_000_000 + 700_000
     )
-    assert res["estimated_commerce_revenue_opportunity_krw"] > 3_000_000
+    assert res["estimated_commerce_revenue_opportunity_krw"] > 1_500_000
     assert len(res["weekly_visit_schedule"]) == 3  # 8명 actionable, 일 3명 -> 3일 슬롯
 
 
@@ -606,7 +629,7 @@ def test_competition_scenario_3_municipality_10_case_batch_triage() -> None:
 # ---------------------------------------------------------------------------
 
 def test_edge_cases_empty_risks_100_cases_unsorted_logs_and_validation() -> None:
-    # 1) risk_factors 미지정(22품목 전체 분기한정법) 빠른 완료 및 한도 준수
+    # 1) risk_factors 미지정 시 한도 소진 목적 임의 추천 차단 (needs_risk_assessment)
     res_all = optimize_welfare_equipment_commerce(
         grade="1등급",
         copay_tier="기초수급",
@@ -614,8 +637,11 @@ def test_edge_cases_empty_risks_100_cases_unsorted_logs_and_validation() -> None
         remaining_months_in_year=12,
         risk_factors=None,
     )
-    assert 0 < res_all["selected_covered_total_krw"] <= ANNUAL_EQUIPMENT_CAP_KRW
+    assert res_all["status"] == "needs_risk_assessment"
+    assert res_all["selected_covered_equipment"] == []
+    assert res_all["selected_covered_total_krw"] == 0
     assert res_all["senior_copay_krw"] == 0
+    assert res_all["assessment_prompt"] is not None
 
     # 2) 100명 최대 배치 트리아지 정상 동작
     hundred_cases = [
@@ -661,3 +687,261 @@ def test_edge_cases_empty_risks_100_cases_unsorted_logs_and_validation() -> None
     with pytest.raises(ValueError, match="100명 이하"):
         triage_municipality_caseload(hundred_cases + [hundred_cases[0]])
 
+
+
+# ---------------------------------------------------------------------------
+# 8. P0 / P1 / P2 회귀 검증 테스트 (Codex Astra 감사 전 항목 커버)
+# ---------------------------------------------------------------------------
+
+def test_p0_1_event_based_risk_floors_and_knowledge_05_sla() -> None:
+    """실제 낙상 1회, 배회 1회, 수축기 혈압 160 이상 2일 반복 -> 최소 경고(50점, 48시간 이내 대면 방문 점검);
+    혈압 >= 180 또는 <= 90 -> 긴급개입(75점, 즉시 비상연락 및 당일 긴급 대응)."""
+    # 1) 단독 낙상 1회 -> 최소 경고
+    fall_only = analyze_care_log_risk_and_trend(
+        logs=[
+            {"date": "2026-04-01", "meal_pct": 95, "med_taken": True, "sleep_hours": 7.5, "fall_incidents": 1, "mood_score": 4}
+        ]
+    )
+    assert fall_only["risk_score"] >= 50
+    assert fall_only["risk_tier"] == "경고"
+    assert fall_only["urgency_sla"] == "48시간 이내 대면 방문 점검"
+    assert fall_only["guardian_notice_data"]["urgency_sla"] == "48시간 이내 대면 방문 점검"
+    assert fall_only["municipality_monitoring_report_data"]["urgency_sla"] == "48시간 이내 대면 방문 점검"
+
+    # 2) 단독 배회 1회 -> 최소 경고
+    wander_only = analyze_care_log_risk_and_trend(
+        logs=[
+            {"date": "2026-04-01", "meal_pct": 90, "med_taken": True, "sleep_hours": 7.0, "wandering_incidents": 1}
+        ]
+    )
+    assert wander_only["risk_score"] >= 50
+    assert wander_only["risk_tier"] == "경고"
+
+    # 3) 수축기 혈압 160 이상 2일 반복 -> 최소 경고
+    bp_160_twice = analyze_care_log_risk_and_trend(
+        logs=[
+            {"date": "2026-04-01", "meal_pct": 90, "med_taken": True, "sleep_hours": 7.0, "bp_systolic": 162},
+            {"date": "2026-04-02", "meal_pct": 90, "med_taken": True, "sleep_hours": 7.0, "bp_systolic": 165},
+        ]
+    )
+    assert bp_160_twice["risk_score"] >= 50
+    assert bp_160_twice["risk_tier"] == "경고"
+
+    # 4) 수축기 혈압 180 이상 또는 90 이하 -> 긴급개입
+    bp_185 = analyze_care_log_risk_and_trend(
+        logs=[{"date": "2026-04-01", "bp_systolic": 185}]
+    )
+    assert bp_185["risk_score"] >= 75
+    assert bp_185["risk_tier"] == "긴급개입"
+    assert bp_185["urgency_sla"] == "즉시 비상연락 및 당일 긴급 대응"
+
+    bp_85 = analyze_care_log_risk_and_trend(
+        logs=[{"date": "2026-04-01", "bp_systolic": 85}]
+    )
+    assert bp_85["risk_score"] >= 75
+    assert bp_85["risk_tier"] == "긴급개입"
+
+
+def test_p0_2_cognitive_grade_blocks_visit_care_and_13h_plus_fee() -> None:
+    """인지지원등급 일반 방문요양 차단 + 최적화에서 방문요양 미생성 + 13h_plus 수가 지원 검증."""
+    # 감사 게이트에서 인지지원등급 방문요양 BLOCK
+    audit = audit_care_and_equipment_claim(
+        grade="인지지원등급",
+        copay_tier="일반",
+        planned_home_care_schedule={"visit_care": {"sessions_per_month": 1, "minutes": 180}},
+    )
+    assert audit["gate_status"] == "BLOCK"
+    assert any(v["code"] == "INELIGIBLE_SERVICE_FOR_GRADE" for v in audit["violations"])
+    assert audit["avoided_overpayment_krw"] == 57_020
+
+    # 최적화에서 인지지원등급은 일반 방문요양을 생성하지 않음 (주야간보호 중심)
+    plan = optimize_home_care_plan(
+        grade="인지지원등급",
+        copay_tier="일반",
+        care_needs=["치매", "인지저하"],
+        prefer_day_night_care=False,  # False를 주어도 인지지원등급은 주야간보호 허용
+    )
+    services = {line["service"] for line in plan["optimized_plan"]["line_items"]}
+    assert "방문요양" not in services
+    assert "주야간보호" in services
+
+    # 13h_plus 주야간보호 수가 (1등급 82,370원)
+    audit_13h = audit_care_and_equipment_claim(
+        grade="1등급",
+        copay_tier="일반",
+        planned_home_care_schedule={"day_night_care": {"days_per_month": 20, "duration": "13h_plus"}},
+    )
+    assert audit_13h["home_care_summary"]["planned_monthly_cost_krw"] == 82_370 * 20
+    assert audit_13h["home_care_summary"]["additional_cap_eligible"] is True
+    assert audit_13h["home_care_summary"]["effective_cap_if_additional_applied_krw"] == int(round(2_512_900 * 1.10))
+
+
+def test_p0_3_pilot_30pct_copay_and_medical_aid_distinction() -> None:
+    """예비급여 디지털 복약알림기 30% 본인부담(78,000원) + 모호한 의료급여/수급자 거부 검증."""
+    opt = optimize_welfare_equipment_commerce(
+        grade="4등급",
+        copay_tier="일반",
+        risk_factors=["복약누락"],
+        smart_priority=True,
+    )
+    pill_items = [i for i in opt["selected_covered_equipment"] if i["item_id"] == "digital_pill_dispenser"]
+    assert len(pill_items) == 1
+    assert pill_items[0]["is_pilot_benefit"] is True
+    assert pill_items[0]["applied_copay_rate"] == 0.30
+    assert pill_items[0]["senior_copay_krw"] == 78_000  # 260,000 * 30%
+    assert opt["pilot_region_confirmation_required"] is True
+
+    # 기타의료급여(6%) vs 기초의료급여(0%) 구분 및 모호한 별칭 거부
+    opt_6 = optimize_welfare_equipment_commerce(
+        grade="4등급", copay_tier="기타의료급여", risk_factors=["보행불안"]
+    )
+    assert opt_6["copay_rate"] == 0.06
+    assert opt_6["senior_copay_krw"] > 0
+
+    opt_0 = optimize_welfare_equipment_commerce(
+        grade="4등급", copay_tier="기초의료급여", risk_factors=["보행불안"]
+    )
+    assert opt_0["copay_rate"] == 0.0
+    assert opt_0["senior_copay_krw"] == 0
+
+    for ambiguous in ("수급자", "의료급여", "의료급여수급자"):
+        with pytest.raises(ValueError, match="모호한 본인부담 구분"):
+            optimize_welfare_equipment_commerce(grade="4등급", copay_tier=ambiguous, risk_factors=["낙상위험"])
+
+
+def test_p0_4_unregistered_products_and_new_catalog_items() -> None:
+    """등록 제품 0건 품목(낙상알림시스템·대화형 정서지원기기)은 확정 합계 제외 + 감사 REVIEW_REQUIRED,
+    수동침대·목욕리프트·간이변기·실외용 경사로 정식 등록 및 실내용 경사로 구입 전용 검증."""
+    opt = optimize_welfare_equipment_commerce(
+        grade="3등급",
+        copay_tier="일반",
+        risk_factors=["낙상위험", "우울", "독거"],
+    )
+    selected_ids = {i["item_id"] for i in opt["selected_covered_equipment"]}
+    confirm_ids = {i["item_id"] for i in opt["confirmation_needed_items"]}
+    assert "fall_alert_system" not in selected_ids
+    assert "companion_ai_robot" not in selected_ids
+    assert "fall_alert_system" in confirm_ids
+    assert "companion_ai_robot" in confirm_ids
+
+    # 감사 게이트: 낙상알림시스템 단독 청구 시 PASS 대신 REVIEW_REQUIRED
+    audit_unreg = audit_care_and_equipment_claim(
+        grade="3등급",
+        copay_tier="일반",
+        planned_equipment_items=[{"item": "낙상알림시스템", "mode": "purchase"}],
+    )
+    assert audit_unreg["gate_status"] == "REVIEW_REQUIRED"
+    assert any(f["code"] == "UNREGISTERED_PRODUCT_CONFIRMATION_REQUIRED" for f in audit_unreg["review_required_findings"])
+
+    # 수동침대·목욕리프트·간이변기 정상 등록 및 간이변기 연 2개 허용 / 이동변기 분리
+    audit_new = audit_care_and_equipment_claim(
+        grade="2등급",
+        copay_tier="일반",
+        planned_equipment_items=[
+            {"item": "수동침대", "mode": "rental", "months": 6},
+            {"item": "목욕리프트", "mode": "rental", "months": 3},
+            {"item": "간이변기", "mode": "purchase", "qty": 2},
+            {"item": "실내용 경사로", "mode": "purchase", "qty": 4},
+        ],
+    )
+    assert audit_new["gate_status"] == "PASS"
+
+    # 실내용 경사로를 대여로 청구하면 구입 전용 위반으로 BLOCK
+    audit_indoor_rent = audit_care_and_equipment_claim(
+        grade="3등급",
+        copay_tier="일반",
+        planned_equipment_items=[{"item": "실내용 경사로", "mode": "rental", "months": 3}],
+    )
+    assert audit_indoor_rent["gate_status"] == "BLOCK"
+    assert any(v["code"] == "INVALID_EQUIPMENT_MODE" for v in audit_indoor_rent["violations"])
+
+
+def test_p0_5_strict_schedule_validation_and_mismatch_block() -> None:
+    """빈 스케줄 {}, 알 수 없는 키, 음수, weeks_per_month 범위 이탈, 일정-총액 불일치 차단 검증."""
+    with pytest.raises(ValueError, match="비어 있습니다"):
+        audit_care_and_equipment_claim(
+            grade="4등급", copay_tier="일반", planned_home_care_schedule={}, planned_home_care_cost_krw=2_000_000
+        )
+    with pytest.raises(ValueError, match="지원하지 않는 재가급여 스케줄 키"):
+        audit_care_and_equipment_claim(
+            grade="4등급", copay_tier="일반", planned_home_care_schedule={"방문요양": {"sessions_per_month": 5}}
+        )
+    with pytest.raises(ValueError, match="weeks_per_month"):
+        audit_care_and_equipment_claim(grade="4등급", copay_tier="일반", weeks_per_month=6)
+    with pytest.raises(ValueError, match="0 이상"):
+        audit_care_and_equipment_claim(
+            grade="4등급", copay_tier="일반", planned_home_care_schedule={"visit_care": {"sessions_per_month": -2, "minutes": 60}}
+        )
+
+    # 일정과 직접 입력 총액이 다르면 BLOCK
+    mismatch = audit_care_and_equipment_claim(
+        grade="4등급",
+        copay_tier="일반",
+        planned_home_care_schedule={"visit_care": {"sessions_per_month": 4, "minutes": 180}},
+        planned_home_care_cost_krw=999_999,
+    )
+    assert mismatch["gate_status"] == "BLOCK"
+    assert any(v["code"] == "HOME_CARE_COST_SCHEDULE_MISMATCH" for v in mismatch["violations"])
+
+
+def test_p1_10krw_truncation_and_no_double_counting_avoided_overpayment() -> None:
+    """10원 미만 절사(17,450 * 15% = 2,610원) 및 한도 소진 + 매트리스 구입 시 예방액 중복 계상 차단 검증."""
+    # 방문요양 30분 1회 17,450원 일반 15% -> 2,610원 (2,618원 반올림 금지)
+    plan_check = optimize_home_care_plan(
+        grade="4등급",
+        copay_tier="일반",
+        requested_schedule={"visit_care": {"sessions_per_month": 1, "minutes": 30}},
+    )
+    assert plan_check["requested_schedule_audit"]["copay_within_cap_krw"] == 2_610
+
+    # 연 한도 1,600,000원 전액 소진 상태에서 매트리스(360,000원) 1개월 구입 청구 -> 예방액 360,000원 (672,000원 금지)
+    audit = audit_care_and_equipment_claim(
+        grade="4등급",
+        copay_tier="일반",
+        used_equipment_amount_krw=1_600_000,
+        planned_equipment_items=[{"item": "욕창예방매트리스", "mode": "purchase", "qty": 1, "months": 1}],
+        remaining_months_in_year=1,
+    )
+    assert audit["gate_status"] == "BLOCK"
+    assert audit["avoided_overpayment_krw"] == 360_000
+
+
+def test_p1_missing_observations_calendar_streak_bool_parsing_and_triage_overflow() -> None:
+    """결측치 미측정 보존, 날짜 차이 기반 연속 복약 누락, 문자열 'false' 파싱, 트리아지 수용량 초과 경고 검증."""
+    # 1) 빈 관찰값은 None 보존 (100% / True / 7.0으로 채우지 않음)
+    sparse = analyze_care_log_risk_and_trend(logs=[{"date": "2026-04-01"}])
+    assert sparse["metrics"]["first_half_meal_avg_pct"] is None
+    assert sparse["metrics"]["first_half_sleep_avg_hours"] is None
+    assert sparse["metrics"]["medication_adherence_pct"] is None
+    assert sparse["metrics"]["avg_mood_score"] is None
+
+    # 2) 날짜가 띄엄띄엄(4/1, 4/5)이거나 같은 날 중복(4/1 두 건)일 때 연속 2일로 오인하지 않음
+    spaced = analyze_care_log_risk_and_trend(
+        logs=[
+            {"date": "2026-04-01", "med_taken": False},
+            {"date": "2026-04-01", "med_taken": False},
+            {"date": "2026-04-05", "med_taken": False},
+        ]
+    )
+    assert spaced["metrics"]["log_days"] == 2
+    assert spaced["metrics"]["consecutive_missed_med_days"] == 1
+
+    # 3) 트리아지 문자열 "false" -> living_alone=False & 긴급 6명·일일 1건 수용량 초과 가시화
+    overflow_cases = [
+        {
+            "case_id": f"U-{i}",
+            "name": f"긴급{i}",
+            "grade": "2등급",
+            "copay_tier": "일반",
+            "clinical_risk_score": 80 + i,
+            "living_alone": "false" if i == 1 else True,
+            "days_since_last_visit": 10,
+        }
+        for i in range(1, 7)
+    ]
+    tr = triage_municipality_caseload(overflow_cases, max_daily_visits=1)
+    u1 = next(c for c in tr["prioritized_cases"] if c["case_id"] == "U-1")
+    assert u1["living_alone"] is False
+    assert len(tr["unassigned_cases"]) == 1  # 6명 중 5명 배정, 1명 미배정
+    assert len(tr["sla_breach_cases"]) == 5  # Day 1 1명만 당일 SLA 충족, 나머지 5명 SLA 초과
+    assert tr["capacity_overflow_warning"] is not None

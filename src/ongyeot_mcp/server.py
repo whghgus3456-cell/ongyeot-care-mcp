@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
-from starlette.responses import JSONResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ongyeot_mcp.engines import (
     analyze_care_log_risk_and_trend as _analyze_care_log_risk_and_trend,
@@ -56,6 +57,8 @@ def create_mcp_server() -> FastMCP:
         stateless_http=True,
         json_response=True,
         streamable_http_path=MCP_ENDPOINT,
+        # KakaoCloud 배포 시 동적 프록시 Host 헤더를 허용하기 위해 SDK DNS 리바인딩 보호를 비활성화하고,
+        # 대신 _OngyeotMCPGateway에서 MCP 2025-03-26 사양에 맞는 명시적 Origin 헤더 검증을 강제한다.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
 
@@ -64,43 +67,44 @@ def create_mcp_server() -> FastMCP:
         description=(
             "2026년 장기요양 복지용구 연간 160만원 공단 급여 한도 내에서 내구연한·연간수량 중복을 차단하고, "
             "겸용 품목의 구입·대여 손익분기를 비교해 임상 위험 커버 효용을 극대화하는 최적 복지용구 조합을 계산합니다. "
+            "예비급여 시범사업 품목은 일반 30% 본인부담률과 12개 시군구 확인 조건을 적용하며, "
             "당뇨·연하곤란·낙상 등 비급여 민간 실버 커머스 상품은 공단 한도와 엄격히 분리하여 별도 추천합니다."
         ),
     )
     def optimize_welfare_equipment_commerce(
         grade: Annotated[
             str,
-            Field(description="어르신 장기요양 등급 (예: '1등급', '2등급', '3등급', '4등급', '5등급', '인지지원등급')"),
+            Field(description='어르신 장기요양 등급 (예: "1등급", "2등급", "3등급", "4등급", "5등급", "인지지원등급")'),
         ],
         copay_tier: Annotated[
             str,
-            Field(description="본인부담률 구분 ('일반'[15%], '감경9'[9%], '감경6'[6%], '기초수급'[0%], '의료급여'[0%])"),
+            Field(description='본인부담률 구분 ("일반"[15%], "감경9"[9%], "감경6"[6%], "기초수급"[0%], "기초의료급여"[0%], "기타의료급여"[6%])'),
         ],
         used_equipment_amount_krw: Annotated[
             int,
-            Field(description="당해 적용구간 내 이미 사용한 복지용구 공단 급여액(원). 기본값 0"),
+            Field(description="당해 개인별 적용구간 내 이미 사용한 복지용구 총 급여비용(공단부담금+본인부담금 합산, 원). 기본값 0"),
         ] = 0,
         remaining_months_in_year: Annotated[
             int,
-            Field(description="복지용구 연간 적용구간 잔여 개월 수(1~12). 겸용 품목 구입 vs 대여 손익분기 계산에 사용. 기본값 12"),
+            Field(description="복지용구 개인별 연간 적용구간 잔여 개월 수(1~12). 겸용 품목 구입 vs 대여 손익분기 계산에 사용. 기본값 12"),
         ] = 12,
         risk_factors: Annotated[
             list[str] | str | None,
-            Field(description="어르신 임상·생활 위험 요인 목록 또는 쉼표 구분 문자열 (예: ['낙상위험', '복약누락', '독거', '배회', '욕창위험'])"),
+            Field(description='어르신 임상·생활 위험 요인 JSON 배열 또는 쉼표 구분 문자열 (예: ["낙상위험", "복약누락", "독거", "배회", "욕창위험"])'),
         ] = None,
         prior_purchases: Annotated[
             list[dict[str, Any]] | str | None,
             Field(
                 description=(
-                    "과거 복지용구 구입·대여 이력 목록 또는 JSON 배열 문자열. "
-                    "예: [{'item': '목욕의자', 'years_ago': 1}, {'item': '지팡이', 'years_ago': 2}]. "
+                    "과거 복지용구 구입·대여 이력 JSON 배열 또는 문자열. "
+                    '예: [{"item": "목욕의자", "years_ago": 1}, {"item": "지팡이", "years_ago": 2}]. '
                     "내구연한 중복 차단 및 만료 재구입 가능 여부를 자동 판정합니다."
                 )
             ),
         ] = None,
         smart_priority: Annotated[
             bool,
-            Field(description="스마트 복지용구 및 예비급여 기기(낙상알림시스템, 디지털 복약알림기, GPS 배회감지기 등) 우선 추천 가중치 부여 여부. 기본값 True"),
+            Field(description="스마트 복지용구 및 예비급여 기기(디지털 복약알림기, GPS 배회감지기 등) 우선 추천 가중치 부여 여부. 기본값 True"),
         ] = True,
         copay_budget_krw: Annotated[
             int | None,
@@ -112,7 +116,7 @@ def create_mcp_server() -> FastMCP:
         ] = True,
         health_conditions: Annotated[
             list[str] | str | None,
-            Field(description="만성질환·건강상태 목록 또는 쉼표 구분 문자열 (예: ['당뇨', '고혈압', '연하곤란', '영양저하'])"),
+            Field(description='만성질환·건강상태 JSON 배열 또는 쉼표 구분 문자열 (예: ["당뇨", "고혈압", "연하곤란", "영양저하"])'),
         ] = None,
         exclude_items: Annotated[
             list[str] | str | None,
@@ -140,22 +144,21 @@ def create_mcp_server() -> FastMCP:
         description=(
             "2026년 장기요양 등급별 월 재가급여 한도와 법정 수가표(주야간보호·방문요양·방문간호·방문목욕)를 기반으로 "
             "한도 초과 0원(100% 본인부담 페널티 차단) 최적 월간 케어플랜을 설계합니다. "
-            "기존 요청 스케줄이 있으면 초과 페널티를 정확히 진단·절감액을 계산하고, "
-            "2026년 돌봄통합지원법 4대 분야 지자체 연계 서비스와 바우처 차감까지 함께 제시합니다."
+            "인지지원등급 일반 방문요양 제한 및 주야간보호 월 15일(8시간+) 이용 시 10%/20% 추가한도 요건을 반영합니다."
         ),
     )
     def optimize_home_care_plan(
         grade: Annotated[
             str,
-            Field(description="어르신 장기요양 등급 ('1등급', '2등급', '3등급', '4등급', '5등급', '인지지원등급')"),
+            Field(description='어르신 장기요양 등급 ("1등급", "2등급", "3등급", "4등급", "5등급", "인지지원등급")'),
         ],
         copay_tier: Annotated[
             str,
-            Field(description="본인부담률 구분 ('일반'[15%], '감경9'[9%], '감경6'[6%], '기초수급'[0%], '의료급여'[0%])"),
+            Field(description='본인부담률 구분 ("일반"[15%], "감경9"[9%], "감경6"[6%], "기초수급"[0%], "기초의료급여"[0%], "기타의료급여"[6%])'),
         ],
         care_needs: Annotated[
             list[str] | str | None,
-            Field(description="돌봄 필요 요인 목록 또는 쉼표 구분 문자열 (예: ['치매', '만성질환', '목욕불편', '독거', '와상'])"),
+            Field(description='돌봄 필요 요인 JSON 배열 또는 쉼표 구분 문자열 (예: ["치매", "만성질환", "목욕불편", "독거", "와상"])'),
         ] = None,
         prefer_day_night_care: Annotated[
             bool,
@@ -174,10 +177,10 @@ def create_mcp_server() -> FastMCP:
             Field(
                 description=(
                     "사전 점검할 희망 주간·월간 스케줄 JSON 객체 또는 문자열. "
-                    "예: {'day_night_care': {'days_per_week': 5, 'duration': '8_10h'}, "
-                    "'visit_care': {'sessions_per_week': 5, 'minutes': 180}, "
-                    "'visit_bath': {'sessions_per_month': 4, 'bath_type': '차량내'}, "
-                    "'visit_nurse': {'sessions_per_month': 4, 'duration': '60분미만'}}"
+                    '예: {"day_night_care": {"days_per_week": 5, "duration": "8_10h"}, '
+                    '"visit_care": {"sessions_per_week": 2, "minutes": 180}, '
+                    '"visit_bath": {"sessions_per_month": 4, "bath_type": "차량내"}, '
+                    '"visit_nurse": {"sessions_per_month": 4, "duration": "60분미만"}}'
                 )
             ),
         ] = None,
@@ -189,6 +192,10 @@ def create_mcp_server() -> FastMCP:
             int,
             Field(description="주간 스케줄 월 환산 기준 주 수(1~5). 기본값 4"),
         ] = 4,
+        apply_day_night_additional_cap: Annotated[
+            bool,
+            Field(description="주야간보호 월 15일 이상(1일 8시간 이상) 이용 시 1·2등급 +10%, 3~5등급 +20% 추가 월 한도 적용 여부. 기본값 False"),
+        ] = False,
     ) -> str:
         """2026년 재가급여 월 한도 내 최적 케어플랜 및 돌봄통합지원 연계안을 산출합니다."""
         result = _optimize_home_care_plan(
@@ -201,6 +208,7 @@ def create_mcp_server() -> FastMCP:
             requested_schedule=requested_schedule,
             local_voucher_krw=local_voucher_krw,
             weeks_per_month=weeks_per_month,
+            apply_day_night_additional_cap=apply_day_night_additional_cap,
         )
         return _to_korean_json(result)
 
@@ -208,8 +216,8 @@ def create_mcp_server() -> FastMCP:
         name="analyze_care_log_risk_and_trend",
         description=(
             "요양보호사가 기록한 일일 케어로그 시계열(식사율·복약·수면·낙상·배회·정서·혈압)을 결정론적으로 분석하여 "
-            "전반기 대비 후반기 악화 추이, 연속 복약 누락일, 가중 위험점수(0~100), 위험등급(정상/주의/경고/긴급개입), "
-            "대응 SLA(48시간 내 대면 방문 등), 후속 스마트 복지용구 추천, "
+            "전반기 대비 후반기 악화 추이, 연속 복약 누락일, 사건별 최소 위험등급 하한선이 반영된 가중 위험점수(0~100), "
+            "위험등급(정상/주의/경고/긴급개입), 대응 SLA, 후속 스마트 복지용구 추천, "
             "보호자 알림장 데이터 및 지자체 통합돌봄 3개월 모니터링 보고서 데이터를 동시에 생성합니다."
         ),
     )
@@ -218,19 +226,19 @@ def create_mcp_server() -> FastMCP:
             list[dict[str, Any]] | str,
             Field(
                 description=(
-                    "일일 케어로그 배열 또는 JSON 배열 문자열. "
-                    "각 항목 키: date(YYYY-MM-DD), meal_pct(0~100), med_taken(bool), sleep_hours(float), "
-                    "fall_incidents(int), wandering_incidents(int), mood_score(1~5), bp_systolic(int|null), notes(str)"
+                    "일일 케어로그 JSON 배열 또는 문자열. "
+                    '예: [{"date": "2026-04-01", "meal_pct": 85, "med_taken": true, "sleep_hours": 7.0, '
+                    '"fall_incidents": 0, "wandering_incidents": 0, "mood_score": 4, "bp_systolic": 128, "notes": "양호"}]'
                 )
             ),
         ],
         senior_name: Annotated[
             str,
-            Field(description="어르신 성함 또는 호칭 (예: '김영숙 어르신'). 기본값 '어르신'"),
+            Field(description='어르신 성함 또는 호칭 (예: "김영숙 어르신"). 기본값 "어르신"'),
         ] = "어르신",
         grade: Annotated[
             str | None,
-            Field(description="어르신 장기요양 등급 (선택 입력, 예: '3등급')"),
+            Field(description='어르신 장기요양 등급 (선택 입력, 예: "3등급")'),
         ] = None,
         living_alone: Annotated[
             bool,
@@ -249,10 +257,10 @@ def create_mcp_server() -> FastMCP:
     @mcp.tool(
         name="triage_municipality_caseload",
         description=(
-            "지자체 통합돌봄 전담부서 또는 재가센터가 관리하는 다수 어르신(2~100명)의 데이터를 일괄 분석하여 "
+            "지자체 통합돌봄 전담부서 또는 재가센터가 관리하는 다수 어르신(1~100명)의 데이터를 일괄 분석하여 "
             "임상 위험도, 방문 공백(3개월 모니터링 기준), 복지용구 연 160만원 한도 소멸 임박도를 종합 점수화합니다. "
-            "긴급개입(48시간내)·우선방문(금주내)·한도소멸임박_매칭대상(30일내)·정기관리 4단계 분류, "
-            "소멸 위기 급여액·커머스 전환 매출 기회·주간 방문 스케줄을 일괄 산출합니다."
+            "긴급개입(당일즉시)·우선방문(48시간내)·한도소멸임박_매칭대상(30일내)·정기관리 4단계 분류, "
+            "소멸 위기 급여액·커머스 전환 매출 기회·주간 방문 스케줄 및 수용량 초과 경고를 일괄 산출합니다."
         ),
     )
     def triage_municipality_caseload(
@@ -260,9 +268,9 @@ def create_mcp_server() -> FastMCP:
             list[dict[str, Any]] | str,
             Field(
                 description=(
-                    "어르신 사례 배열(최대 100명) 또는 JSON 배열 문자열. "
+                    "어르신 사례 JSON 배열(최대 100명) 또는 문자열. "
                     "각 항목 키: case_id, name(또는 senior_name), grade, copay_tier, clinical_risk_score(0~100), "
-                    "days_since_last_visit, remaining_equipment_cap_krw(또는 used_equipment_amount_krw), "
+                    "days_since_last_visit, remaining_equipment_cap_krw(또는 used_equipment_amount_krw: 공단+본인 총 급여비용), "
                     "days_until_cap_expiry, living_alone, risk_factors, district"
                 )
             ),
@@ -282,19 +290,19 @@ def create_mcp_server() -> FastMCP:
     @mcp.tool(
         name="audit_care_and_equipment_claim",
         description=(
-            "2026년 장기요양 재가급여 및 복지용구 청구안을 사전에 검증하는 법정 규정·과다지출 감사 게이트(PASS/BLOCK)입니다. "
-            "월 재가급여 한도 초과(100% 자부담 페널티), 연 160만원 복지용구 한도 초과, 내구연한 중복 급여, "
-            "연간 수량 한도 초과, 구입·대여 품목 구분 오류, 겸용 품목 비최적 방식 선택을 정확히 적발하고 예방 절감액을 산출합니다."
+            "2026년 장기요양 재가급여 및 복지용구 청구안을 사전에 검증하는 법정 규정·과다지출 감사 게이트(PASS/REVIEW_REQUIRED/BLOCK)입니다. "
+            "등급별 불가 서비스(인지지원등급 방문요양), 월 재가급여 한도 초과, 주야간보호 10%/20% 추가한도 요건, "
+            "연 160만원 복지용구 한도 초과, 내구연한·연간수량 중복, 예비급여 30% 본인부담, 미등록 시판제품 확인 필요를 정확히 판정합니다."
         ),
     )
     def audit_care_and_equipment_claim(
         grade: Annotated[
             str,
-            Field(description="어르신 장기요양 등급 ('1등급'~'5등급', '인지지원등급')"),
+            Field(description='어르신 장기요양 등급 ("1등급"~"5등급", "인지지원등급")'),
         ],
         copay_tier: Annotated[
             str,
-            Field(description="본인부담률 구분 ('일반', '감경9', '감경6', '기초수급', '의료급여')"),
+            Field(description='본인부담률 구분 ("일반", "감경9", "감경6", "기초수급", "기초의료급여", "기타의료급여")'),
         ],
         planned_home_care_schedule: Annotated[
             dict[str, Any] | str | None,
@@ -306,32 +314,36 @@ def create_mcp_server() -> FastMCP:
         ] = None,
         used_equipment_amount_krw: Annotated[
             int,
-            Field(description="당해 연도 이미 사용한 복지용구 공단 급여액(원). 기본값 0"),
+            Field(description="당해 개인별 적용구간 내 이미 사용한 복지용구 총 급여비용(공단부담금+본인부담금 합산, 원). 기본값 0"),
         ] = 0,
         planned_equipment_items: Annotated[
             list[dict[str, Any]] | str | None,
             Field(
                 description=(
-                    "신규 청구 예정 복지용구 목록 또는 JSON 배열 문자열. "
-                    "예: [{'item': '목욕의자', 'mode': 'purchase', 'qty': 1}, "
-                    "{'item': '전동침대', 'mode': 'rental', 'months': 6}]"
+                    "신규 청구 예정 복지용구 JSON 배열 또는 문자열. "
+                    '예: [{"item": "목욕의자", "mode": "purchase", "qty": 1}, '
+                    '{"item": "전동침대", "mode": "rental", "months": 6}]'
                 )
             ),
         ] = None,
         prior_purchases: Annotated[
             list[dict[str, Any]] | str | None,
-            Field(description="과거 복지용구 구입·대여 이력 목록 또는 JSON 배열 문자열 (내구연한·연간수량 중복 검증용)"),
+            Field(description="과거 복지용구 구입·대여 이력 JSON 배열 또는 문자열 (내구연한·연간수량 중복 검증용)"),
         ] = None,
         remaining_months_in_year: Annotated[
             int,
-            Field(description="연간 적용구간 잔여 개월 수(1~12). 겸용 품목 손익분기 감사에 사용. 기본값 12"),
+            Field(description="개인별 연간 적용구간 잔여 개월 수(1~12). 겸용 품목 손익분기 감사에 사용. 기본값 12"),
         ] = 12,
         weeks_per_month: Annotated[
             int,
             Field(description="주간 재가급여 스케줄 월 환산 기준 주 수(1~5). 기본값 4"),
         ] = 4,
+        apply_day_night_additional_cap: Annotated[
+            bool,
+            Field(description="주야간보호 월 15일 이상(1일 8시간 이상) 추가 월 한도(1·2등급 +10%, 3~5등급 +20%) 적용 여부. 기본값 False"),
+        ] = False,
     ) -> str:
-        """재가급여·복지용구 청구안의 법정 위반 및 과다지출 여부를 감사하여 PASS/BLOCK 판정을 반환합니다."""
+        """재가급여·복지용구 청구안의 법정 위반 및 과다지출 여부를 감사하여 PASS/REVIEW_REQUIRED/BLOCK 판정을 반환합니다."""
         result = _audit_care_and_equipment_claim(
             grade=grade,
             copay_tier=copay_tier,
@@ -342,17 +354,98 @@ def create_mcp_server() -> FastMCP:
             prior_purchases=prior_purchases,
             remaining_months_in_year=remaining_months_in_year,
             weeks_per_month=weeks_per_month,
+            apply_day_night_additional_cap=apply_day_night_additional_cap,
         )
         return _to_korean_json(result)
 
     return mcp
 
 
+_ALLOWED_ORIGIN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^https?://(localhost|127\.0\.0\.1)(:[0-9]{1,5})?$", re.IGNORECASE),
+    re.compile(r"^https://([a-zA-Z0-9-]+\.)*be-myagent\.ai$", re.IGNORECASE),
+)
+
+
+def _is_allowed_origin(origin: str) -> bool:
+    """MCP 2025-03-26 전송 사양에 따라 허용된 Origin인지 검증한다."""
+    cleaned = origin.strip().rstrip("/")
+    if not cleaned:
+        return False
+    for pattern in _ALLOWED_ORIGIN_PATTERNS:
+        if pattern.fullmatch(cleaned):
+            return True
+    extra_env = os.environ.get("ALLOWED_ORIGINS", "")
+    if extra_env:
+        allowed_extra = {o.strip().rstrip("/").lower() for o in extra_env.split(",") if o.strip()}
+        if cleaned.lower() in allowed_extra:
+            return True
+    return False
+
+
+async def _read_full_body(receive: Receive) -> bytes:
+    chunks: list[bytes] = []
+    while True:
+        message = await receive()
+        if message["type"] == "http.request":
+            body = message.get("body", b"")
+            if body:
+                chunks.append(body)
+            if not message.get("more_body", False):
+                break
+        elif message["type"] == "http.disconnect":
+            break
+    return b"".join(chunks)
+
+
+def _make_replay_receive(body_bytes: bytes) -> Receive:
+    sent = False
+
+    async def _receive() -> Message:
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body_bytes, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    return _receive
+
+
+def _replace_content_length(headers: list[tuple[bytes, bytes]], length: int) -> list[tuple[bytes, bytes]]:
+    filtered = [(k, v) for k, v in headers if k.lower() != b"content-length"]
+    filtered.append((b"content-length", str(length).encode("ascii")))
+    return filtered
+
+
 class _OngyeotMCPGateway:
-    """FastMCP Streamable HTTP ASGI 앱에 헬스체크 및 `POST /` 별칭을 제공하는 경량 ASGI 래퍼."""
+    """FastMCP Streamable HTTP ASGI 앱에 헬스체크, Origin 검증, JSON-RPC 배치 수신을 제공하는 경량 ASGI 래퍼."""
 
     def __init__(self, mcp_asgi_app: ASGIApp) -> None:
         self._mcp_app = mcp_asgi_app
+
+    async def _invoke_single_mcp(
+        self,
+        scope: Scope,
+        item_body: bytes,
+    ) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+        sub_headers = _replace_content_length(list(scope.get("headers", [])), len(item_body))
+        sub_scope: Scope = {**scope, "headers": sub_headers}
+        status_code = 200
+        resp_headers: list[tuple[bytes, bytes]] = []
+        resp_chunks: list[bytes] = []
+
+        async def _capture_send(message: Message) -> None:
+            nonlocal status_code, resp_headers
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+                resp_headers = list(message.get("headers", []))
+            elif message["type"] == "http.response.body":
+                chunk = message.get("body", b"")
+                if chunk:
+                    resp_chunks.append(chunk)
+
+        await self._mcp_app(sub_scope, _make_replay_receive(item_body), _capture_send)
+        return status_code, resp_headers, b"".join(resp_chunks)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -362,13 +455,49 @@ class _OngyeotMCPGateway:
 
         method = scope.get("method", "GET").upper()
         path = scope.get("path", "/")
+        raw_headers = list(scope.get("headers", []))
 
-        if method in {"GET", "HEAD"} and path in {"/", "/health", "/healthz"}:
+        # 1. Origin 헤더 검증 (MCP 2025-03-26 보안 요구사항: Origin 없으면 서버 간 통신 허용, 있으면 화이트리스트 강제)
+        origin_value: str | None = None
+        accept_idx: int | None = None
+        accept_value = ""
+        for idx, (key, val) in enumerate(raw_headers):
+            k_lower = key.lower()
+            if k_lower == b"origin":
+                origin_value = val.decode("latin-1", errors="ignore")
+            elif k_lower == b"accept":
+                accept_idx = idx
+                accept_value = val.decode("latin-1", errors="ignore")
+
+        if origin_value is not None and not _is_allowed_origin(origin_value):
+            response = JSONResponse(
+                {"error": "Forbidden Origin", "origin": origin_value},
+                status_code=403,
+            )
+            await response(scope, receive, send)
+            return
+
+        # 2. 헬스체크 (/health, /healthz) 및 GET / 분기 (SSE 명시 요청 시 /mcp로 라우팅)
+        if method in {"GET", "HEAD"} and path in {"/health", "/healthz"}:
             response = JSONResponse(_HEALTH_PAYLOAD, status_code=200)
             await response(scope, receive, send)
             return
 
-        # `POST /` 또는 `POST /mcp/` 요청은 투명하게 `/mcp`로 재작성
+        if method in {"GET", "HEAD"} and path == "/":
+            accept_lower = accept_value.lower()
+            if "text/event-stream" in accept_lower and "*/*" not in accept_lower:
+                sse_scope = {
+                    **scope,
+                    "path": MCP_ENDPOINT,
+                    "raw_path": MCP_ENDPOINT.encode("ascii"),
+                }
+                await self._mcp_app(sse_scope, receive, send)
+                return
+            response = JSONResponse(_HEALTH_PAYLOAD, status_code=200)
+            await response(scope, receive, send)
+            return
+
+        # 3. `POST /` 또는 `POST /mcp/` 요청은 투명하게 `/mcp`로 재작성
         updated_scope = scope
         if method == "POST" and path in {"/", "/mcp/"}:
             updated_scope = {
@@ -377,25 +506,70 @@ class _OngyeotMCPGateway:
                 "raw_path": MCP_ENDPOINT.encode("ascii"),
             }
 
-        # curl 등 간이 클라이언트가 Accept 헤더를 누락하거나 단일 MIME만 보낼 때 406 방지
+        # 4. Accept 헤더 협상: 누락 또는 와일드카드(*/*)일 때만 기본값 주입 (명시적 text/event-stream 단독 등은 덮어쓰지 않음)
         if method == "POST" and updated_scope.get("path") == MCP_ENDPOINT:
-            headers = list(updated_scope.get("headers", []))
-            accept_idx: int | None = None
-            has_both_accept = False
-            for idx, (key, val) in enumerate(headers):
-                if key.lower() == b"accept":
-                    accept_idx = idx
-                    val_lower = val.lower()
-                    if b"application/json" in val_lower and b"text/event-stream" in val_lower:
-                        has_both_accept = True
-                    break
-            if not has_both_accept:
+            accept_lower = accept_value.lower().strip()
+            if accept_idx is None or not accept_lower or "*/*" in accept_lower:
+                headers = list(updated_scope.get("headers", []))
                 normalized_accept = (b"accept", b"application/json, text/event-stream")
                 if accept_idx is not None:
                     headers[accept_idx] = normalized_accept
                 else:
                     headers.append(normalized_accept)
                 updated_scope = {**updated_scope, "headers": headers}
+
+            # 5. MCP 2025-03-26 JSON-RPC 배치 수신 지원
+            body_bytes = await _read_full_body(receive)
+            parsed_body: Any = None
+            is_json_list = False
+            if body_bytes.strip().startswith(b"["):
+                try:
+                    parsed_body = json.loads(body_bytes.decode("utf-8"))
+                    is_json_list = isinstance(parsed_body, list)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    is_json_list = False
+
+            if is_json_list:
+                if len(parsed_body) == 0:
+                    err_resp = JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32600, "message": "Invalid Request: empty batch"},
+                        },
+                        status_code=400,
+                    )
+                    await err_resp(updated_scope, _make_replay_receive(b""), send)
+                    return
+
+                batch_responses: list[Any] = []
+                for item in parsed_body:
+                    item_bytes = json.dumps(item, ensure_ascii=False).encode("utf-8")
+                    st, _, resp_bytes = await self._invoke_single_mcp(updated_scope, item_bytes)
+                    if st == 202 or not resp_bytes.strip():
+                        continue
+                    if st >= 400:
+                        try:
+                            err_payload = json.loads(resp_bytes.decode("utf-8"))
+                            err_resp = JSONResponse(err_payload, status_code=st)
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            err_resp = Response(content=resp_bytes, status_code=st)
+                        await err_resp(updated_scope, _make_replay_receive(b""), send)
+                        return
+                    try:
+                        batch_responses.append(json.loads(resp_bytes.decode("utf-8")))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+
+                if not batch_responses:
+                    resp = Response(status_code=202)
+                else:
+                    resp = JSONResponse(batch_responses, status_code=200)
+                await resp(updated_scope, _make_replay_receive(b""), send)
+                return
+
+            await self._mcp_app(updated_scope, _make_replay_receive(body_bytes), send)
+            return
 
         await self._mcp_app(updated_scope, receive, send)
 
