@@ -405,3 +405,80 @@ def test_p2_tool_descriptions_have_no_single_quoted_json(live_server_url: str) -
             assert "{'" not in desc and "[{'item'" not in desc, (
                 f"{tool['name']}.{prop_name} 설명에 작은따옴표 의사 JSON이 남아 있음: {desc}"
             )
+
+
+def test_p2_primitive_schemas_and_compact_payloads_for_builder(live_server_url: str) -> None:
+    """BeMyAgent Builder/Langflow 호환: 원시 파라미터 스키마(anyOf/object/array 0건) 및 응답 크기 <= 2800자 검증."""
+    data = _rpc_post(
+        live_server_url,
+        "/mcp",
+        {"jsonrpc": "2.0", "id": 601, "method": "tools/list", "params": {}},
+    )
+    for tool in data["result"]["tools"]:
+        for prop_name, prop_schema in tool["inputSchema"]["properties"].items():
+            assert "anyOf" not in prop_schema, f"{tool['name']}.{prop_name}에 anyOf 존재"
+            assert prop_schema.get("type") in {"string", "integer", "boolean"}, (
+                f"{tool['name']}.{prop_name} 비원시 타입: {prop_schema}"
+            )
+
+    # 시나리오 1 단축 문자열 prior_purchases + JSON 문자열 requested_schedule 검증
+    sched_str = json.dumps(
+        {
+            "day_night_care": {"days_per_week": 5, "duration": "8_10h"},
+            "visit_care": {"sessions_per_week": 2, "minutes": 180},
+            "visit_bath": {"sessions_per_month": 4, "bath_type": "차량내"},
+            "visit_nurse": {"sessions_per_month": 4, "duration": "60분미만"},
+        },
+        ensure_ascii=False,
+    )
+    r1 = _call_tool(
+        live_server_url,
+        "optimize_welfare_equipment_commerce",
+        {
+            "grade": "3등급",
+            "copay_tier": "감경9",
+            "used_equipment_amount_krw": 170_000,
+            "remaining_months_in_year": 8,
+            "risk_factors": "낙상위험,복약누락,치매,독거",
+            "prior_purchases": "목욕의자:1,지팡이:2",
+            "health_conditions": "당뇨",
+        },
+    )
+    assert r1["selected_covered_total_krw"] == 1_389_100
+    assert r1["senior_copay_krw"] == 148_410
+    assert r1["total_commerce_conversion_krw"] == 1_880_100
+    assert any(b["item_id"] == "bath_chair" for b in r1["blocked_items"])
+    assert any(r["item_id"] == "walking_cane" for r in r1["re_eligible_items"])
+    assert len(json.dumps(r1, ensure_ascii=False, separators=(",", ":"))) <= 2800
+
+    r2 = _call_tool(
+        live_server_url,
+        "optimize_home_care_plan",
+        {
+            "grade": "3등급",
+            "copay_tier": "감경9",
+            "care_needs": "치매,당뇨,독거",
+            "need_visit_nurse": "true",
+            "need_visit_bath": "true",
+            "requested_schedule": sched_str,
+        },
+    )
+    assert r2["requested_schedule_audit"]["excess_over_cap_krw"] == 691_800
+    assert len(json.dumps(r2, ensure_ascii=False, separators=(",", ":"))) <= 2800
+
+    r3 = _call_tool(
+        live_server_url,
+        "audit_care_and_equipment_claim",
+        {
+            "grade": "3등급",
+            "copay_tier": "감경9",
+            "planned_home_care_schedule": sched_str,
+            "used_equipment_amount_krw": 170_000,
+            "planned_equipment_items": json.dumps([{"item": "목욕의자", "mode": "purchase", "qty": 1}], ensure_ascii=False),
+            "prior_purchases": "목욕의자:1,지팡이:2",
+            "remaining_months_in_year": 8,
+        },
+    )
+    assert r3["gate_status"] == "BLOCK"
+    assert r3["avoided_overpayment_krw"] == 849_800
+    assert len(json.dumps(r3, ensure_ascii=False, separators=(",", ":"))) <= 2800
